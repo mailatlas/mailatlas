@@ -19,13 +19,16 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version-file: .python-version
-      - name: Build distribution artifacts
+      - name: Install release verification dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install build
-          python -m build
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+          python -m pip install -e ".[dev]"
+      - name: Validate release tag
+        run: python scripts/verify_release.py --tag "$GITHUB_REF_NAME"
+      - name: Run test suite
+        run: make PYTHON=python check
+      - name: Build and smoke-test release artifacts
+        run: python scripts/smoke_release.py --build --expected-version "${GITHUB_REF_NAME#v}"
       - name: Render Homebrew formula
         env:
           GITHUB_OWNER: ${{ github.repository_owner }}
@@ -36,6 +39,10 @@ jobs:
             --version "${GITHUB_REF_NAME#v}" \
             --sdist dist/mailatlas-${GITHUB_REF_NAME#v}.tar.gz \
             --output release-assets/mailatlas.rb
+      - name: Validate Homebrew formula syntax
+        run: ruby -c release-assets/mailatlas.rb
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2.3.3
         with:

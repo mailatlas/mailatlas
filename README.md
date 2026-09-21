@@ -1,6 +1,6 @@
 # MailAtlas
 
-**MailAtlas turns email files and live mailboxes into cleaned text, HTML, assets, metadata, exportable artifacts, and local outbound email audit records for applications.**
+**MailAtlas makes email accessible to AI agents by turning files and live mailboxes into cleaned text, HTML, assets, metadata, exportable artifacts, and local sent-message records.**
 
 MailAtlas has local email I/O paths:
 
@@ -182,7 +182,7 @@ You can also override the root per command with `--root`.
 ## Next Steps
 
 - Use the [Quickstart walkthrough](https://mailatlas.dev/docs/getting-started/quickstart/) for the file-based path.
-- Use [IMAP Receive](https://mailatlas.dev/docs/getting-started/manual-imap-sync/) when MailAtlas should connect to a live mailbox.
+- Use [IMAP receive](https://mailatlas.dev/docs/getting-started/manual-imap-receive/) when MailAtlas should connect to a live mailbox.
 - Use the [CLI overview](https://mailatlas.dev/docs/cli/overview/) for the full command surface.
 - Use [mailatlas/sample-data](https://github.com/mailatlas/sample-data) for synthetic `.eml` and `.mbox` fixtures.
 - Use [mailatlas/examples](https://github.com/mailatlas/examples) for runnable demos and integration examples.
@@ -423,8 +423,12 @@ MailAtlas writes ordinary files to the filesystem and indexes them in SQLite by 
 - `store.db` for the SQLite index, receive accounts, receive cursors, receive runs, IMAP receive cursors, and outbound send records
 
 These are ordinary files and metadata rows. If you are embedding MailAtlas inside a service, you
-can move them into your own blob store and database. PDF export uses headless Chrome or Chromium
-against the stored HTML snapshot when one exists, and falls back to generated HTML from cleaned text otherwise.
+can move them into your own blob store and database. HTML and PDF exports sanitize stored HTML,
+remove active content and remote auto-loading subresources, preserve ordinary HTTP(S) and `mailto:`
+links, and embed only allowlisted extracted raster images. PDF export uses headless Chrome or
+Chromium with an isolated profile and falls back to generated HTML from cleaned text when needed.
+Raw messages, raw HTML, Markdown, JSON, and extracted assets remain untrusted input for downstream
+consumers.
 Markdown export prints to stdout by default with absolute local asset paths, or writes a
 `document.md` plus copied `assets/` bundle when you pass `--out <directory>`.
 Outbound provider secrets are read from CLI flags, environment variables, or explicit Python
@@ -443,7 +447,7 @@ Outbound provider secrets are read from CLI flags, environment variables, or exp
 - [Documentation](https://mailatlas.dev/docs)
 - [Installation guide](https://mailatlas.dev/docs/getting-started/installation/)
 - [Quickstart walkthrough](https://mailatlas.dev/docs/getting-started/quickstart/)
-- [IMAP Receive](https://mailatlas.dev/docs/getting-started/manual-imap-sync/)
+- [IMAP receive](https://mailatlas.dev/docs/getting-started/manual-imap-receive/)
 - [CLI overview](https://mailatlas.dev/docs/cli/overview/)
 - [Examples repository](https://github.com/mailatlas/examples)
 - [Sample data repository](https://github.com/mailatlas/sample-data)

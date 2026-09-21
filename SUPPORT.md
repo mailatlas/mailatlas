@@ -15,7 +15,7 @@ Include:
 - your Python version and operating system
 - the exact command or API call you ran
 - fixture details or a synthetic reproduction sample
-- the parser-cleaning flags or IMAP auth mode involved
+- the relevant parser, receive, send, authentication, or MCP configuration, with secrets removed
 
 ## Security Reports
 

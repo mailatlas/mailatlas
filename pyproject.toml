@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mailatlas"
-version = "0.2.0"
-description = "Local email ingestion, mailbox receive, export, sending, and audit trails for AI agents and data applications."
+version = "0.3.0"
+description = "Email access for AI agents across files, Gmail, IMAP, MCP, and provider-backed sending."
 requires-python = ">=3.11"
 readme = "README.md"
 license = "MIT"

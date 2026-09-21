@@ -7,15 +7,50 @@ semantic, but the project is still in alpha and may ship breaking changes betwee
 
 ## [Unreleased]
 
+## [0.3.0]
+
+### Added
+
+- Added provider-backed outbound email through SMTP, the Gmail API, and Cloudflare Email Service,
+  with local drafts, dry runs, sent-message records, attachments, BCC handling, provider status,
+  and idempotency keys in the same email workspace.
+- Added Gmail OAuth authorization, status, and logout commands, including send-only, receive-only,
+  and combined capabilities plus optional operating-system keychain storage.
+- Added provider-neutral mailbox receive for Gmail and IMAP, with incremental cursors, bounded
+  receive passes, foreground polling, account status, and receive-run history.
+- Added an optional stdio MCP server for listing, reading, and exporting stored messages; inspecting
+  sent messages; creating drafts; and explicitly enabling live receive or send actions.
+- Added `limit` and `offset` pagination to MCP document and sent-message list tools.
+
 ### Changed
 
-- Split repository responsibilities across dedicated MailAtlas org repos for the docs site,
-  examples, sample data, Homebrew tap, and private RFC planning.
-- Kept this repository focused on the core Python package, CLI, tests, CI, release workflow, and
-  public governance docs.
+- Replaced the IMAP-specific `sync` workflow with `receive --provider imap` and the shared
+  `ReceiveConfig` API used by Gmail and IMAP.
+- Moved the docs site, examples, sample data, Homebrew tap, and private planning into dedicated
+  MailAtlas organization repositories while keeping the Python package, CLI, tests, release
+  workflow, and public governance files in this repository.
+- Release verification now rejects tag/package-version mismatches and stale or unexpected build
+  artifacts, installs both the wheel and source distribution, and verifies that the source
+  distribution contains its tests and synthetic fixtures.
+- Updated the package and CLI descriptions to reflect Gmail, IMAP, MCP, and provider-backed send.
+
+### Fixed
+
+- Fixed generated Homebrew formulas to download the exact GitHub Release source distribution whose
+  SHA-256 checksum is embedded in the formula.
+
+### Security
+
+- Hardened HTML and PDF export to sanitize stored HTML. Scripts and active content, remote
+  auto-loading subresources, raw data URLs, SVG, and unregistered local resources are removed;
+  ordinary HTTP(S) and `mailto:` links remain usable; and only allowlisted extracted raster images
+  are embedded. PDF rendering also denies outbound HTTP(S), uses an isolated browser profile, and
+  no longer passes `--no-sandbox` or broad file-access flags.
 
 ### Removed
 
+- Removed the `sync` CLI command and the IMAP-specific `ImapSyncConfig` and `sync_imap` API. Use
+  `receive --provider imap` or `ReceiveConfig(provider="imap")` instead.
 - Removed the docs site, example app and demo scripts, rich sample-data corpus, Homebrew formula
   source, private specs, and obsolete setup files from the core package repository.
 

@@ -9,12 +9,14 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import types
 import urllib.parse
 import unittest
 from unittest import mock
 from email.message import EmailMessage
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -36,6 +38,7 @@ from mailatlas.core import (
     parse_eml,
 )
 from mailatlas.core import pdf as pdf_module
+from mailatlas.core import html_security as html_security_module
 from mailatlas.core.gmail_auth import (
     FileTokenStore,
     GmailAuthConfig,
@@ -67,6 +70,9 @@ SVG_BYTES = (
     b'</svg>'
 )
 CSV_BYTES = b"port,dwell_days\nLAX,3.1\nSEA,2.4\n"
+PNG_BYTES = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
 
 
 def _write_message(path: Path, message: EmailMessage) -> None:
@@ -83,7 +89,7 @@ def _write_fake_pdf_browser(path: Path) -> None:
         "      ;;\n"
         "  esac\n"
         "done\n"
-        "printf '%s' '%PDF-1.4\\n% fake mailatlas pdf\\n' > \"$out\"\n",
+        "printf '%s' '%PDF-1.4\\n% fake mailatlas pdf\\n%%EOF\\n' > \"$out\"\n",
         encoding="utf-8",
     )
     path.chmod(0o755)
@@ -138,6 +144,74 @@ def _html_inline_attachment_message() -> EmailMessage:
     message = _html_inline_message()
     message.replace_header("Message-ID", "<html-attachment-1@example.com>")
     message.add_attachment(CSV_BYTES, maintype="text", subtype="csv", filename="port-dwell.csv")
+    return message
+
+
+def _hostile_html_message() -> EmailMessage:
+    message = EmailMessage()
+    message["Subject"] = "Hostile HTML"
+    message["From"] = "Hostile Sender <hostile@example.com>"
+    message["To"] = "team@example.com"
+    message["Date"] = "Sun, 03 Mar 2024 12:00:00 +0000"
+    message["Message-ID"] = "<hostile-html-1@example.com>"
+    message.set_content("Visible fallback body")
+    message.add_alternative(
+        r"""
+        <html>
+          <head>
+            <title>Hostile export</title>
+            <style>
+              @import url('https://tracker.invalid/import.css');
+              .safe { color: #123456; background-image: url(//tracker.invalid/background.png); }
+              .escaped { color: blue; background-image: u\72l(https://tracker.invalid/escaped.png); }
+            </style>
+          </head>
+          <body onload="fetch('https://tracker.invalid/onload')">
+            <script>fetch('https://tracker.invalid/script')</script>
+            <iframe src="https://tracker.invalid/frame"></iframe>
+            <p class="safe" onclick="fetch('//tracker.invalid/click')"
+               style="color: red; background: url(https://tracker.invalid/inline.png)">Visible HTML body</p>
+            <a href="https://reading.example/article">Safe reading link</a>
+            <a href="javascript:alert('bad')">Unsafe link text</a>
+            <a href="http://[">Malformed link text</a>
+            <img src="https://tracker.invalid/pixel.png" alt="remote pixel">
+            <img src="http://[" alt="malformed remote pixel">
+            <img src="//tracker.invalid/protocol-relative.png" alt="protocol-relative pixel">
+            <img src="https&#x3a;//tracker.invalid/entity-obfuscated.png" alt="entity-obfuscated pixel">
+            <img src="%5c%5cattacker.invalid%5cshare%5cpixel.png" alt="encoded UNC pixel">
+            <img src="%2f%2fattacker.invalid/share/pixel.png" alt="encoded protocol-relative pixel">
+            <img src="C%3a%5csecrets%5cpixel.png" alt="encoded drive pixel">
+            <img src="cid:chart-1" onerror="fetch('https://tracker.invalid/error')" alt="local chart">
+            <img src="cid:unsafe-svg" alt="unsafe svg">
+            <img src="cid:spoofed-active" alt="spoofed active asset">
+            <img src="cid:spoofed-raster" alt="spoofed raster asset">
+            <svg><script>fetch('https://tracker.invalid/inline-svg')</script></svg>
+            <form action="https://tracker.invalid/form">
+              <button formaction="https://tracker.invalid/button">Submit</button>
+              <p>Preserved form copy</p>
+            </form>
+          </body>
+        </html>
+        """,
+        subtype="html",
+    )
+    html_part = message.get_payload()[1]
+    html_part.add_related(PNG_BYTES, maintype="image", subtype="png", cid="<chart-1>", filename="chart.png")
+    html_part.add_related(SVG_BYTES, maintype="image", subtype="svg+xml", cid="<unsafe-svg>", filename="unsafe.svg")
+    html_part.add_related(
+        b"<html><script>fetch('https://tracker.invalid/spoofed')</script></html>",
+        maintype="application",
+        subtype="xhtml+xml",
+        cid="<spoofed-active>",
+        filename="spoofed.png",
+    )
+    html_part.add_related(
+        b"<svg xmlns='http://www.w3.org/2000/svg'><script>fetch('https://tracker.invalid/mislabeled')</script></svg>",
+        maintype="image",
+        subtype="png",
+        cid="<spoofed-raster>",
+        filename="mislabeled.png",
+    )
     return message
 
 
@@ -393,10 +467,15 @@ class MailAtlasTests(unittest.TestCase):
             exported = json.loads(atlas.export_document(refs[0].id, format="json"))
 
             self.assertEqual(len(exported["assets"]), 1)
-            self.assertTrue((atlas.workspace_path / exported["body_html_path"]).exists())
+            stored_html_path = atlas.workspace_path / exported["body_html_path"]
+            self.assertTrue(stored_html_path.exists())
+            stored_html = stored_html_path.read_text(encoding="utf-8")
+            self.assertIn("../assets/", stored_html)
+            self.assertIn("chart.svg", stored_html)
             html = atlas.export_document(refs[0].id, format="html")
-            self.assertIn("../assets/", html)
-            self.assertIn("chart.svg", html)
+            self.assertIn("Hello HTML world.", html)
+            self.assertNotIn("../assets/", html)
+            self.assertNotIn("chart.svg", html)
             asset_path = atlas.workspace_path / exported["assets"][0]["file_path"]
             self.assertIn("<svg", asset_path.read_text(encoding="utf-8"))
 
@@ -2451,12 +2530,12 @@ class MailAtlasTests(unittest.TestCase):
             self.assertTrue(pdf_path.exists())
             self.assertTrue(pdf_path.read_bytes().startswith(b"%PDF-1.4"))
 
-    def test_export_html_rewrites_asset_paths_for_out_path(self) -> None:
+    def test_export_html_embeds_safe_raster_assets_for_out_path(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             eml_path = root / "inline.eml"
             export_path = root / "exports" / "document.html"
-            _write_message(eml_path, _html_inline_message())
+            _write_message(eml_path, _hostile_html_message())
 
             atlas = MailAtlas(db_path=root / "store.db", workspace_path=root / "workspace")
             refs = atlas.ingest_eml([eml_path])
@@ -2466,16 +2545,540 @@ class MailAtlasTests(unittest.TestCase):
             html_content = html_path.read_text(encoding="utf-8")
 
             self.assertEqual(html_path, export_path.resolve())
-            self.assertIn("../workspace/assets/", html_content)
-            self.assertNotIn("../assets/", html_content)
+            self.assertIn("data:image/png;base64,", html_content)
+            self.assertNotIn("workspace/assets/", html_content)
 
-    def test_pdf_renderer_uses_virtual_time_budget(self) -> None:
-        class FakeCompletedProcess:
-            def __init__(self, destination: Path):
-                self.stdout = ""
-                self.stderr = ""
-                destination.write_bytes(b"%PDF-1.4\n% fake render\n")
+    def test_html_export_removes_active_content_and_remote_resource_fetches(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            eml_path = root / "hostile.eml"
+            export_path = root / "exports" / "hostile.html"
+            _write_message(eml_path, _hostile_html_message())
 
+            atlas = MailAtlas(db_path=root / "store.db", workspace_path=root / "workspace")
+            refs = atlas.ingest_eml([eml_path])
+            stored = json.loads(atlas.export_document(refs[0].id, format="json"))
+            raw_html_path = atlas.workspace_path / stored["body_html_path"]
+            raw_html = raw_html_path.read_text(encoding="utf-8")
+
+            exported_content = atlas.export_document(refs[0].id, format="html")
+            export_path.parent.mkdir()
+            written_path = Path(atlas.export_document(refs[0].id, format="html", out_path=export_path))
+            written_content = written_path.read_text(encoding="utf-8")
+
+            self.assertIn("<script>", raw_html)
+            self.assertIn("tracker.invalid", raw_html)
+            for sanitized in (exported_content, written_content):
+                self.assertIn("Content-Security-Policy", sanitized)
+                self.assertIn("Visible HTML body", sanitized)
+                self.assertIn("Preserved form copy", sanitized)
+                self.assertIn('href="https://reading.example/article"', sanitized)
+                self.assertIn("Unsafe link text", sanitized)
+                self.assertIn("Malformed link text", sanitized)
+                self.assertIn("local chart", sanitized)
+                self.assertIn("unsafe svg", sanitized)
+                self.assertIn("spoofed active asset", sanitized)
+                self.assertIn("spoofed raster asset", sanitized)
+                self.assertNotIn("tracker.invalid", sanitized)
+                self.assertNotIn("attacker.invalid", sanitized)
+                self.assertNotIn("javascript:", sanitized)
+                self.assertNotIn("<script", sanitized)
+                self.assertNotIn("<iframe", sanitized)
+                self.assertNotIn("<form", sanitized)
+                self.assertNotIn("<button", sanitized)
+                self.assertNotIn("onclick=", sanitized)
+                self.assertNotIn("onerror=", sanitized)
+                self.assertNotIn("onload=", sanitized)
+                self.assertNotIn("background-image", sanitized)
+                self.assertNotIn("unsafe.svg", sanitized)
+                self.assertNotIn("spoofed.png", sanitized)
+                self.assertEqual(sanitized.count("data:image/png;base64,"), 1)
+            self.assertIn("data:image/png;base64,", exported_content)
+            self.assertIn("data:image/png;base64,", written_content)
+
+    def test_html_export_recovers_body_after_unclosed_head_content(self) -> None:
+        cases = {
+            "head": (
+                "<html><head><title>Missing head close</title><body><p>Visible head body</p></body></html>",
+                "Visible head body",
+            ),
+            "style": (
+                "<html><head><style>.visible { color: green; }<body><p>Swallowed style body</p></body></html>",
+                "Fallback style body",
+            ),
+            "title": (
+                "<html><head><title>Unclosed title<body><p>Visible title body</p></body></html>",
+                "Fallback title body",
+            ),
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            atlas = MailAtlas(db_path=root / "store.db", workspace_path=root / "workspace")
+            for ordinal, (name, (hostile_html, expected_body)) in enumerate(cases.items(), start=1):
+                message = EmailMessage()
+                message["Subject"] = f"Malformed {name}"
+                message["From"] = "Malformed Sender <malformed@example.com>"
+                message["To"] = "team@example.com"
+                message["Message-ID"] = f"<malformed-{ordinal}@example.com>"
+                message.set_content(f"Fallback {name} body")
+                message.add_alternative(hostile_html, subtype="html")
+                eml_path = root / f"{name}.eml"
+                _write_message(eml_path, message)
+
+                document_ref = atlas.ingest_eml([eml_path])[0]
+                exported = atlas.export_document(document_ref.id, format="html")
+
+                self.assertIn(expected_body, exported)
+
+    def test_html_export_uses_text_fallback_for_empty_sanitized_containers(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            eml_path = root / "empty-sanitized.eml"
+            message = EmailMessage()
+            message["Subject"] = "Empty sanitized body"
+            message["From"] = "Fallback Sender <fallback@example.com>"
+            message["To"] = "team@example.com"
+            message["Message-ID"] = "<empty-sanitized@example.com>"
+            message.set_content("Useful fallback body")
+            message.add_alternative(
+                "<html><body><div><p></p><img src='https://tracker.invalid/pixel.png'></div></body></html>",
+                subtype="html",
+            )
+            _write_message(eml_path, message)
+            atlas = MailAtlas(db_path=root / "store.db", workspace_path=root / "workspace")
+            document_ref = atlas.ingest_eml([eml_path])[0]
+
+            exported = atlas.export_document(document_ref.id, format="html")
+
+            self.assertIn("Useful fallback body", exported)
+            self.assertNotIn("tracker.invalid", exported)
+
+    def test_html_export_does_not_mistake_closed_raw_text_for_a_body_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            eml_path = root / "raw-text.eml"
+            message = EmailMessage()
+            message["Subject"] = "Raw text boundaries"
+            message["From"] = "Raw Sender <raw@example.com>"
+            message["To"] = "team@example.com"
+            message["Message-ID"] = "<raw-text-boundaries@example.com>"
+            message.set_content("Fallback raw text body")
+            message.add_alternative(
+                "<html><head>"
+                "<title>İ Subject with <body> text</title>"
+                "<style>p::before { content: '<body>'; color: red; }</style>"
+                "</head><body><p>Visible raw text body</p></body></html>",
+                subtype="html",
+            )
+            _write_message(eml_path, message)
+            atlas = MailAtlas(db_path=root / "store.db", workspace_path=root / "workspace")
+            document_ref = atlas.ingest_eml([eml_path])[0]
+
+            exported = atlas.export_document(document_ref.id, format="html")
+
+            self.assertIn("<title>İ Subject with &lt;body&gt; text</title>", exported)
+            self.assertIn("Visible raw text body", exported)
+            self.assertNotIn("'; color: red; }", exported)
+
+    def test_html_export_accepts_stored_windows_asset_separators_without_relpath(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            eml_path = root / "hostile.eml"
+            export_path = root / "exports" / "hostile.html"
+            _write_message(eml_path, _hostile_html_message())
+            atlas = MailAtlas(db_path=root / "store.db", workspace_path=root / "workspace")
+            document_ref = atlas.ingest_eml([eml_path])[0]
+            stored = json.loads(atlas.export_document(document_ref.id, format="json"))
+            raw_html_path = atlas.workspace_path / stored["body_html_path"]
+            raw_html_path.write_text(
+                raw_html_path.read_text(encoding="utf-8").replace("../assets/", "..\\assets\\"),
+                encoding="utf-8",
+            )
+            export_path.parent.mkdir()
+
+            written_path = Path(atlas.export_document(document_ref.id, format="html", out_path=export_path))
+
+            self.assertIn("data:image/png;base64,", written_path.read_text(encoding="utf-8"))
+
+    def test_html_export_rejects_tampered_workspace_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            eml_path = root / "hostile.eml"
+            secret_image = root / "secret.png"
+            secret_html = root / "secret.html"
+            secret_image.write_bytes(PNG_BYTES)
+            secret_html.write_text(
+                "<script>fetch('https://tracker.invalid/tampered-body')</script><p>Secret file body</p>",
+                encoding="utf-8",
+            )
+            _write_message(eml_path, _hostile_html_message())
+            db_path = root / "store.db"
+            atlas = MailAtlas(db_path=db_path, workspace_path=root / "workspace")
+            document_ref = atlas.ingest_eml([eml_path])[0]
+
+            with sqlite3.connect(db_path) as connection:
+                connection.execute(
+                    "UPDATE documents SET body_html_path = ? WHERE id = ?",
+                    ("../secret.html", document_ref.id),
+                )
+                connection.execute(
+                    "UPDATE assets SET file_path = ? WHERE document_id = ? AND mime_type = ?",
+                    ("../secret.png", document_ref.id, "image/png"),
+                )
+
+            exported = atlas.export_document(document_ref.id, format="html")
+
+            self.assertIn("Visible fallback body", exported)
+            self.assertNotIn("Secret file body", exported)
+            self.assertNotIn("tracker.invalid", exported)
+            self.assertNotIn("data:image/png;base64,", exported)
+
+    def test_exports_reject_symlinked_workspace_partitions(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            eml_path = root / "hostile.eml"
+            bundle_dir = root / "bundle"
+            _write_message(eml_path, _hostile_html_message())
+            atlas = MailAtlas(db_path=root / "store.db", workspace_path=root / "workspace")
+            document_ref = atlas.ingest_eml([eml_path])[0]
+
+            external_html = root / "external-html"
+            external_assets = root / "external-assets"
+            atlas.workspace_path.joinpath("html").rename(external_html)
+            atlas.workspace_path.joinpath("assets").rename(external_assets)
+            try:
+                atlas.workspace_path.joinpath("html").symlink_to(external_html, target_is_directory=True)
+                atlas.workspace_path.joinpath("assets").symlink_to(external_assets, target_is_directory=True)
+            except OSError:
+                self.skipTest("directory symlinks are unavailable")
+
+            exported_html = atlas.export_document(document_ref.id, format="html")
+            markdown_path = Path(
+                atlas.export_document(document_ref.id, format="markdown", out_path=bundle_dir)
+            )
+            markdown = markdown_path.read_text(encoding="utf-8")
+
+            self.assertIn("Visible fallback body", exported_html)
+            self.assertNotIn("Visible HTML body", exported_html)
+            self.assertNotIn("data:image/png;base64,", exported_html)
+            self.assertIn("Visible fallback body", markdown)
+            self.assertNotIn("Visible HTML body", markdown)
+            self.assertEqual(list((bundle_dir / "assets").iterdir()), [])
+
+    def test_html_export_does_not_read_unreferenced_image_attachments(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            eml_path = root / "hostile.eml"
+            _write_message(eml_path, _hostile_html_message())
+            db_path = root / "store.db"
+            atlas = MailAtlas(db_path=db_path, workspace_path=root / "workspace")
+            document_ref = atlas.ingest_eml([eml_path])[0]
+            relative_large_path = Path("assets") / document_ref.id / "999-unreferenced-large.png"
+            large_path = atlas.workspace_path / relative_large_path
+            with large_path.open("wb") as handle:
+                handle.write(PNG_BYTES)
+                handle.truncate(11 * 1024 * 1024)
+            with sqlite3.connect(db_path) as connection:
+                connection.execute(
+                    """
+                    INSERT INTO assets (id, document_id, ordinal, kind, mime_type, file_path, cid, sha256)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "unreferenced-large-asset",
+                        document_ref.id,
+                        999,
+                        "attachment",
+                        "image/png",
+                        relative_large_path.as_posix(),
+                        None,
+                        "not-read",
+                    ),
+                )
+
+            original_read_bytes = Path.read_bytes
+
+            def guarded_read_bytes(path):
+                if path.resolve() == large_path.resolve():
+                    raise AssertionError("unreferenced attachment was read")
+                return original_read_bytes(path)
+
+            with mock.patch.object(Path, "read_bytes", guarded_read_bytes):
+                exported = atlas.export_document(document_ref.id, format="html")
+
+            self.assertEqual(exported.count("data:image/png;base64,"), 1)
+
+    def test_html_export_drops_referenced_raster_assets_over_size_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            eml_path = root / "hostile.eml"
+            _write_message(eml_path, _hostile_html_message())
+            atlas = MailAtlas(db_path=root / "store.db", workspace_path=root / "workspace")
+            document_ref = atlas.ingest_eml([eml_path])[0]
+            stored = json.loads(atlas.export_document(document_ref.id, format="json"))
+            png_asset = next(asset for asset in stored["assets"] if asset["cid"] == "chart-1")
+            png_path = atlas.workspace_path / png_asset["file_path"]
+            with png_path.open("wb") as handle:
+                handle.write(PNG_BYTES)
+                handle.truncate(11 * 1024 * 1024)
+
+            exported = atlas.export_document(document_ref.id, format="html")
+
+            self.assertIn("local chart", exported)
+            self.assertNotIn("data:image/png;base64,", exported)
+
+    def test_html_sanitizer_enforces_total_embedded_raster_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source_path = root / "source.html"
+            first_path = root / "first.png"
+            second_path = root / "second.png"
+            source_path.write_text("<img src='first.png'><img src='second.png'>", encoding="utf-8")
+            first_path.write_bytes(PNG_BYTES)
+            second_path.write_bytes(PNG_BYTES)
+
+            with mock.patch.object(
+                html_security_module,
+                "_MAX_EMBEDDED_IMAGES_TOTAL_BYTES",
+                len(PNG_BYTES) + 1,
+            ):
+                sanitized = html_security_module.sanitize_html_document(
+                    source_path.read_text(encoding="utf-8"),
+                    source_path=source_path,
+                    allowed_assets={first_path: "image/png", second_path: "image/png"},
+                )
+
+            self.assertEqual(sanitized.count("data:image/png;base64,"), 1)
+
+    def test_security_preprocessors_are_bounded_for_unterminated_input(self) -> None:
+        title_attack = "<title " * 10_000
+        css_attack = "/*x" * 10_000
+        stylesheet_attack = "a" * 100_000
+
+        started = time.monotonic()
+        protected_title = html_security_module._protect_closed_title_content(title_attack)
+        stripped_css = html_security_module._remove_css_comments(css_attack)
+        sanitized_stylesheet = html_security_module._sanitize_stylesheet(stylesheet_attack)
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(protected_title, title_attack)
+        self.assertIsNone(stripped_css)
+        self.assertEqual(sanitized_stylesheet, "")
+        self.assertLess(elapsed, 1.0)
+
+    def test_html_sanitizer_is_bounded_for_deep_mismatched_nesting(self) -> None:
+        hostile_html = (
+            "<div><span>" * 20_000
+            + "</span></div>" * 20_000
+            + "<div>" * 20_000
+            + "</p>" * 20_000
+        )
+
+        started = time.monotonic()
+        sanitized = html_security_module.sanitize_html_document(
+            hostile_html,
+            source_path="/tmp/mailatlas-hostile-depth.html",
+        )
+        elapsed = time.monotonic() - started
+
+        self.assertIn("<div>", sanitized)
+        self.assertLess(elapsed, 1.5)
+
+    def test_pdf_export_only_sends_sanitized_embedded_content_to_browser(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            eml_path = root / "hostile.eml"
+            pdf_path = root / "hostile.pdf"
+            _write_message(eml_path, _hostile_html_message())
+            atlas = MailAtlas(db_path=root / "store.db", workspace_path=root / "workspace")
+            refs = atlas.ingest_eml([eml_path])
+            captured: dict[str, object] = {}
+
+            def fake_run(command, staged_output, stdout_path, stderr_path):
+                captured["command"] = command
+                source_path = Path(urllib.parse.unquote(urllib.parse.urlsplit(command[-1]).path))
+                captured["html"] = source_path.read_text(encoding="utf-8")
+                staged_output.write_bytes(b"%PDF-1.4\n% safe fake render\n%%EOF\n")
+                return 0, "", ""
+
+            with mock.patch.object(pdf_module, "find_pdf_browser", return_value=Path("/fake/chrome")):
+                with mock.patch.object(pdf_module, "_run_pdf_browser", side_effect=fake_run):
+                    rendered = Path(atlas.export_document(refs[0].id, format="pdf", out_path=pdf_path))
+
+            command = captured["command"]
+            staged_html = captured["html"]
+            self.assertEqual(rendered, pdf_path.resolve())
+            self.assertTrue(pdf_path.read_bytes().startswith(b"%PDF-"))
+            self.assertIn("data:image/png;base64,", staged_html)
+            self.assertNotIn("data:image/svg+xml", staged_html)
+            self.assertIn("Visible HTML body", staged_html)
+            self.assertIn('href="https://reading.example/article"', staged_html)
+            self.assertNotIn("tracker.invalid", staged_html)
+            self.assertNotIn("javascript:", staged_html)
+            self.assertNotIn("<script", staged_html)
+            self.assertNotIn("onclick=", staged_html)
+            self.assertIn("--disable-javascript", command)
+            self.assertIn("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", command)
+            self.assertIn("--proxy-bypass-list=<-loopback>", command)
+            self.assertTrue(any(arg.startswith("--proxy-server=http://127.0.0.1:") for arg in command))
+            self.assertFalse(any(arg.startswith("--user-data-dir=") for arg in command))
+            self.assertNotIn("--no-sandbox", command)
+            self.assertNotIn("--allow-file-access-from-files", command)
+            self.assertTrue(command[-1].startswith("file://"))
+
+    def test_pdf_renderer_fails_closed_and_preserves_an_existing_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            html_path = root / "source.html"
+            pdf_path = root / "existing.pdf"
+            html_path.write_text("<p>Safe text</p>", encoding="utf-8")
+            pdf_path.write_bytes(b"previous output")
+
+            with mock.patch.object(pdf_module, "find_pdf_browser", return_value=Path("/fake/chrome")):
+                with mock.patch.object(
+                    pdf_module,
+                    "_run_pdf_browser",
+                    return_value=(23, "", "renderer failed"),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "exit code 23"):
+                        pdf_module.render_pdf_from_html(html_path, pdf_path)
+
+            self.assertEqual(pdf_path.read_bytes(), b"previous output")
+
+    def test_pdf_renderer_rejects_truncated_output(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            html_path = root / "source.html"
+            pdf_path = root / "output.pdf"
+            html_path.write_text("<p>Safe text</p>", encoding="utf-8")
+
+            def truncated_render(command, staged_output, stdout_path, stderr_path):
+                staged_output.write_bytes(b"%PDF-1.4\ntruncated")
+                return 0, "", ""
+
+            with mock.patch.object(pdf_module, "find_pdf_browser", return_value=Path("/fake/chrome")):
+                with mock.patch.object(pdf_module, "_run_pdf_browser", side_effect=truncated_render):
+                    with self.assertRaisesRegex(RuntimeError, "not a complete PDF"):
+                        pdf_module.render_pdf_from_html(html_path, pdf_path)
+
+            self.assertFalse(pdf_path.exists())
+
+    def test_pdf_browser_runner_stops_a_hung_process_after_complete_output(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            staged_output = root / "staged.pdf"
+            stdout_path = root / "stdout.log"
+            stderr_path = root / "stderr.log"
+            process = mock.Mock()
+            process.poll.return_value = None
+            process.pid = 12345
+
+            def start_process(*args, **kwargs):
+                staged_output.write_bytes(b"%PDF-1.4\n% completed render\n%%EOF\n")
+                return process
+
+            with mock.patch.object(pdf_module.subprocess, "Popen", side_effect=start_process):
+                with mock.patch.object(pdf_module, "_stop_browser_process") as stop_process:
+                    returncode, stdout, stderr = pdf_module._run_pdf_browser(
+                        ["/fake/chrome"],
+                        staged_output,
+                        stdout_path,
+                        stderr_path,
+                    )
+
+            self.assertEqual(returncode, 0)
+            self.assertEqual(stdout, "")
+            self.assertEqual(stderr, "")
+            stop_process.assert_called_with(process)
+
+    def test_pdf_browser_runner_preserves_nonzero_exit_with_complete_output(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            staged_output = root / "staged.pdf"
+            stdout_path = root / "stdout.log"
+            stderr_path = root / "stderr.log"
+            process = mock.Mock()
+            process.poll.side_effect = [None, None, 23]
+            process.pid = 12345
+
+            def start_process(*args, **kwargs):
+                staged_output.write_bytes(b"%PDF-1.4\n% completed render\n%%EOF\n")
+                return process
+
+            with mock.patch.object(pdf_module.subprocess, "Popen", side_effect=start_process):
+                with mock.patch.object(pdf_module, "_stop_browser_process"):
+                    with mock.patch.object(pdf_module.time, "sleep"):
+                        with mock.patch.object(
+                            pdf_module.time,
+                            "monotonic",
+                            side_effect=[0.0, 0.0, 0.05, 0.11],
+                        ):
+                            returncode, _, _ = pdf_module._run_pdf_browser(
+                                ["/fake/chrome"],
+                                staged_output,
+                                stdout_path,
+                                stderr_path,
+                            )
+
+            self.assertEqual(returncode, 23)
+
+    def test_real_pdf_browser_makes_no_requests_for_hostile_html(self) -> None:
+        try:
+            browser = pdf_module.find_pdf_browser()
+        except RuntimeError:
+            self.skipTest("Chrome/Chromium is not installed")
+
+        requests: list[str] = []
+
+        class RequestRecorder(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), RequestRecorder)
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                html_path = root / "hostile.html"
+                pdf_path = root / "hostile.pdf"
+                listener = f"http://127.0.0.1:{server.server_address[1]}"
+                html_path.write_text(
+                    "<html><head>"
+                    f"<link rel='stylesheet' href='{listener}/linked.css'>"
+                    f"<style>@import url('{listener}/import.css'); body {{ background-image: url('{listener}/css.png'); }}</style>"
+                    "</head><body>"
+                    f"<script>fetch('{listener}/script')</script>"
+                    f"<img src='{listener}/pixel.png'>"
+                    f"<iframe src='{listener}/frame'></iframe>"
+                    f"<p onclick=\"fetch('{listener}/event')\">Visible content</p>"
+                    f"<a href='{listener}/preserved-link'>Preserved safe link</a>"
+                    "</body></html>",
+                    encoding="utf-8",
+                )
+
+                try:
+                    with mock.patch.object(pdf_module, "find_pdf_browser", return_value=browser):
+                        rendered = pdf_module.render_pdf_from_html(html_path, pdf_path)
+                except RuntimeError as exc:
+                    if "exit code -6" in str(exc):
+                        self.skipTest("Chrome is installed but cannot launch in this process sandbox")
+                    raise
+
+                self.assertEqual(rendered, pdf_path.resolve())
+                self.assertTrue(pdf_path.read_bytes().startswith(b"%PDF-"))
+                self.assertEqual(requests, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            server_thread.join(timeout=5)
+
+    def test_pdf_renderer_uses_bounded_capture_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             html_path = root / "inline.html"
@@ -2483,16 +3086,19 @@ class MailAtlasTests(unittest.TestCase):
             html_path.write_text("<html><body><img src='chart.svg'></body></html>", encoding="utf-8")
             captured: dict[str, list[str]] = {}
 
-            def fake_run(command, stdout=None, stderr=None, text=None, timeout=None):
+            def fake_run(command, staged_output, stdout_path, stderr_path):
                 captured["command"] = command
-                return FakeCompletedProcess(pdf_path)
+                staged_output.write_bytes(b"%PDF-1.4\n% fake render\n%%EOF\n")
+                return 0, "", ""
 
             with mock.patch.object(pdf_module, "find_pdf_browser", return_value=Path("/fake/chrome")):
-                with mock.patch.object(pdf_module.subprocess, "run", side_effect=fake_run):
+                with mock.patch.object(pdf_module, "_run_pdf_browser", side_effect=fake_run):
                     rendered = pdf_module.render_pdf_from_html(html_path, pdf_path)
 
             self.assertEqual(rendered, pdf_path.resolve())
-            self.assertIn("--virtual-time-budget=3000", captured["command"])
+            self.assertIn("--timeout=5000", captured["command"])
+            self.assertNotIn("--no-sandbox", captured["command"])
+            self.assertNotIn("--allow-file-access-from-files", captured["command"])
             self.assertTrue(pdf_path.exists())
 
     def test_boilerplate_lines_are_removed_by_default(self) -> None:
@@ -2632,6 +3238,39 @@ class MailAtlasTests(unittest.TestCase):
             self.assertIn("[port-dwell.csv](assets/002-port-dwell.csv)", markdown)
             self.assertTrue((bundle_dir / "assets" / "001-chart.svg").exists())
             self.assertTrue((bundle_dir / "assets" / "002-port-dwell.csv").exists())
+
+    def test_export_markdown_bundle_rejects_tampered_workspace_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            eml_path = root / "hostile.eml"
+            bundle_dir = root / "bundle"
+            external_html = root / "external.html"
+            external_asset = root / "secret.png"
+            external_html.write_text("<p>External secret body</p>", encoding="utf-8")
+            external_asset.write_bytes(PNG_BYTES)
+            _write_message(eml_path, _hostile_html_message())
+
+            db_path = root / "store.db"
+            atlas = MailAtlas(db_path=db_path, workspace_path=root / "workspace")
+            document_ref = atlas.ingest_eml([eml_path])[0]
+            with sqlite3.connect(db_path) as connection:
+                connection.execute(
+                    "UPDATE documents SET body_html_path = ? WHERE id = ?",
+                    ("../external.html", document_ref.id),
+                )
+                connection.execute(
+                    "UPDATE assets SET file_path = ? WHERE document_id = ? AND cid = ?",
+                    ("../secret.png", document_ref.id, "chart-1"),
+                )
+
+            markdown_path = Path(
+                atlas.export_document(document_ref.id, format="markdown", out_path=bundle_dir)
+            )
+            markdown = markdown_path.read_text(encoding="utf-8")
+
+            self.assertIn("Visible fallback body", markdown)
+            self.assertNotIn("External secret body", markdown)
+            self.assertFalse((bundle_dir / "assets" / "secret.png").exists())
 
     def test_export_markdown_stdout_uses_absolute_asset_paths_without_new_files(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2876,8 +3515,11 @@ class MailAtlasTests(unittest.TestCase):
             inline_doc = json.loads(atlas.export_document(refs[2].id, format="json"))
             self.assertEqual(inline_doc["subject"], "Port dwell times normalize after weather disruptions")
             self.assertEqual(len(inline_doc["assets"]), 1)
+            stored_inline_html = (atlas.workspace_path / inline_doc["body_html_path"]).read_text(encoding="utf-8")
+            self.assertIn("route-heatmap.svg", stored_inline_html)
             inline_html = atlas.export_document(refs[2].id, format="html")
-            self.assertIn("route-heatmap.svg", inline_html)
+            self.assertIn("Synthetic route heatmap", inline_html)
+            self.assertNotIn("route-heatmap.svg", inline_html)
             inline_asset_path = atlas.workspace_path / inline_doc["assets"][0]["file_path"]
             self.assertIn("<svg", inline_asset_path.read_text(encoding="utf-8"))
 

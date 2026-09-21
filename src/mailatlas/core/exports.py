@@ -8,8 +8,9 @@ import shutil
 import tempfile
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
+from .html_security import sanitize_html_document
 from .models import DocumentRecord, StoredAsset
 from .pdf import render_pdf_from_html
 from .storage import WorkspaceStore
@@ -130,13 +131,13 @@ def _build_markdown_asset_references(
     references: list[_MarkdownAssetReference] = []
     by_reference: dict[str, _MarkdownAssetReference] = {}
     by_path: dict[Path, _MarkdownAssetReference] = {}
-    html_path = store.resolve_path(document.body_html_path)
+    html_path = _resolve_contained_workspace_file(store, document.body_html_path, store.html_dir)
 
     for asset in document.assets:
-        source_path = store.resolve_path(asset.file_path)
+        source_path = _resolve_contained_workspace_file(store, asset.file_path, store.assets_dir)
         if source_path is None:
             continue
-        resolved_source = source_path.resolve()
+        resolved_source = source_path
         bundle_path = bundle_dir / "assets" / Path(asset.file_path).name if bundle_dir else None
         target_ref = (
             Path("assets") / Path(asset.file_path).name
@@ -467,7 +468,7 @@ def _build_markdown_content(
     bundle_dir: Path | None,
 ) -> str:
     references, by_reference, by_path = _build_markdown_asset_references(store, document, bundle_dir=bundle_dir)
-    html_path = store.resolve_path(document.body_html_path)
+    html_path = _resolve_contained_workspace_file(store, document.body_html_path, store.html_dir)
     body_markdown = document.body_text.strip()
     rendered_image_asset_ids: set[str] = set()
 
@@ -526,67 +527,91 @@ def _document_to_markdown(store: WorkspaceStore, document_id: str, bundle_dir: P
     return _build_markdown_content(store, document, bundle_dir=None)
 
 
-def _rewrite_export_asset_references(store: WorkspaceStore, document_id: str, html_content: str, destination: Path) -> str:
-    document = store.get_document(document_id)
-    source_html_path = store.resolve_path(document.body_html_path)
-    if not source_html_path:
-        return html_content
+def _resolve_contained_workspace_file(store: WorkspaceStore, value: str | None, root: Path) -> Path | None:
+    if not value:
+        return None
+    relative = Path(value)
+    windows_relative = PureWindowsPath(value)
+    if relative.is_absolute() or windows_relative.is_absolute() or windows_relative.drive or windows_relative.root:
+        return None
 
-    rewritten = html_content
+    if root.is_symlink():
+        return None
+    resolved_root = root.resolve()
+    try:
+        resolved_root.relative_to(store.workspace_path)
+    except ValueError:
+        return None
+    resolved = (store.workspace_path / relative).resolve()
+    try:
+        resolved.relative_to(resolved_root)
+    except ValueError:
+        return None
+    if not resolved.is_file():
+        return None
+    return resolved
+
+
+def _allowed_html_assets(store: WorkspaceStore, document: DocumentRecord) -> dict[Path, str]:
+    allowed: dict[Path, str] = {}
     for asset in document.assets:
-        asset_path = store.resolve_path(asset.file_path)
-        if not asset_path:
+        if not asset.cid or not asset.mime_type.startswith("image/"):
             continue
-        source_relative = os.path.relpath(asset_path, source_html_path.parent)
-        destination_relative = os.path.relpath(asset_path, destination.parent)
-        rewritten = rewritten.replace(source_relative, destination_relative)
-    return rewritten
+        asset_path = _resolve_contained_workspace_file(store, asset.file_path, store.assets_dir)
+        if asset_path is not None:
+            allowed[asset_path] = asset.mime_type
+    return allowed
 
 
-def _document_to_html(store: WorkspaceStore, document_id: str, destination: Path | None = None) -> str:
+def _document_to_html(store: WorkspaceStore, document_id: str) -> str:
     document = store.get_document(document_id)
-    html_path = store.resolve_path(document.body_html_path)
+    html_path = _resolve_contained_workspace_file(store, document.body_html_path, store.html_dir)
     if html_path and html_path.exists():
         html_content = html_path.read_text(encoding="utf-8")
-        if destination is not None:
-            return _rewrite_export_asset_references(store, document_id, html_content, destination)
-        return html_content
+    else:
+        meta_lines = []
+        if document.author:
+            meta_lines.append(f"<p><strong>Author:</strong> {html.escape(document.author)}</p>")
+        if document.received_at:
+            meta_lines.append(f"<p><strong>Received:</strong> {html.escape(document.received_at)}</p>")
+        if document.published_at:
+            meta_lines.append(f"<p><strong>Published:</strong> {html.escape(document.published_at)}</p>")
 
-    meta_lines = []
-    if document.author:
-        meta_lines.append(f"<p><strong>Author:</strong> {html.escape(document.author)}</p>")
-    if document.received_at:
-        meta_lines.append(f"<p><strong>Received:</strong> {html.escape(document.received_at)}</p>")
-    if document.published_at:
-        meta_lines.append(f"<p><strong>Published:</strong> {html.escape(document.published_at)}</p>")
+        paragraphs = [
+            f"<p>{html.escape(paragraph.strip())}</p>"
+            for paragraph in document.body_text.split("\n\n")
+            if paragraph.strip()
+        ]
+        if not paragraphs:
+            paragraphs = ["<p>No body text available.</p>"]
 
-    paragraphs = [
-        f"<p>{html.escape(paragraph.strip())}</p>"
-        for paragraph in document.body_text.split("\n\n")
-        if paragraph.strip()
-    ]
-    if not paragraphs:
-        paragraphs = ["<p>No body text available.</p>"]
+        html_content = (
+            "<!DOCTYPE html>\n"
+            "<html lang=\"en\">\n"
+            "<head>\n"
+            "  <meta charset=\"utf-8\">\n"
+            f"  <title>{html.escape(document.subject)}</title>\n"
+            "  <style>\n"
+            "    body { font-family: Georgia, 'Times New Roman', serif; margin: 2rem auto; max-width: 48rem; color: #1e293b; }\n"
+            "    h1 { font-size: 2rem; margin-bottom: 0.5rem; }\n"
+            "    .meta { color: #475569; font-size: 0.95rem; margin-bottom: 1.5rem; }\n"
+            "    p { line-height: 1.65; margin: 0 0 1rem; }\n"
+            "  </style>\n"
+            "</head>\n"
+            "<body>\n"
+            f"  <h1>{html.escape(document.subject)}</h1>\n"
+            f"  <div class=\"meta\">{''.join(meta_lines)}</div>\n"
+            f"  {''.join(paragraphs)}\n"
+            "</body>\n"
+            "</html>\n"
+        )
+        html_path = store.workspace_path / "html" / f"{document_id}-generated.html"
 
-    return (
-        "<!DOCTYPE html>\n"
-        "<html lang=\"en\">\n"
-        "<head>\n"
-        "  <meta charset=\"utf-8\">\n"
-        f"  <title>{html.escape(document.subject)}</title>\n"
-        "  <style>\n"
-        "    body { font-family: Georgia, 'Times New Roman', serif; margin: 2rem auto; max-width: 48rem; color: #1e293b; }\n"
-        "    h1 { font-size: 2rem; margin-bottom: 0.5rem; }\n"
-        "    .meta { color: #475569; font-size: 0.95rem; margin-bottom: 1.5rem; }\n"
-        "    p { line-height: 1.65; margin: 0 0 1rem; }\n"
-        "  </style>\n"
-        "</head>\n"
-        "<body>\n"
-        f"  <h1>{html.escape(document.subject)}</h1>\n"
-        f"  <div class=\"meta\">{''.join(meta_lines)}</div>\n"
-        f"  {''.join(paragraphs)}\n"
-        "</body>\n"
-        "</html>\n"
+    return sanitize_html_document(
+        html_content,
+        source_path=html_path,
+        allowed_assets=_allowed_html_assets(store, document),
+        fallback_text=document.body_text,
     )
 
 
@@ -616,11 +641,11 @@ def export_document(
             return rendered.as_posix()
         content = rendered
     elif format == "html":
-        destination = Path(out_path).expanduser().resolve() if out_path else None
-        content = _document_to_html(store, document_id, destination=destination)
+        content = _document_to_html(store, document_id)
     elif format == "pdf":
         destination = _export_destination(store, document_id, "pdf", out_path)
-        html_path = store.resolve_path(store.get_document(document_id).body_html_path)
+        document = store.get_document(document_id)
+        html_path = _resolve_contained_workspace_file(store, document.body_html_path, store.html_dir)
         if html_path and html_path.exists():
             source_html_path = html_path
         else:
@@ -628,7 +653,13 @@ def export_document(
                 handle.write(_document_to_html(store, document_id))
                 source_html_path = Path(handle.name)
         try:
-            rendered_path = render_pdf_from_html(source_html_path, destination)
+            allowed_assets = _allowed_html_assets(store, document)
+            rendered_path = render_pdf_from_html(
+                source_html_path,
+                destination,
+                allowed_assets=allowed_assets,
+                fallback_text=document.body_text,
+            )
         finally:
             if source_html_path != html_path and source_html_path.exists():
                 source_html_path.unlink()

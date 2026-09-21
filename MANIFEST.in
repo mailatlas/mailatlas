@@ -1,0 +1,6 @@
+include .github/scripts/render_homebrew_formula.py
+include .github/workflows/release.yml
+include scripts/smoke_release.py
+include scripts/verify_release.py
+recursive-include tests *.py
+recursive-include tests/fixtures *

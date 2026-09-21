@@ -476,7 +476,7 @@ def _build_parser() -> argparse.ArgumentParser:
     root_parent = _root_parent_parser()
     parser = argparse.ArgumentParser(
         prog="mailatlas",
-        description="Local email ingestion, mailbox receive, export, sending, and audit trails for AI agents and data applications.",
+        description="Email access for AI agents across files, Gmail, IMAP, MCP, and provider-backed sending.",
         parents=[root_parent],
     )
     subparsers = parser.add_subparsers(dest="command", required=True)

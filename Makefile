@@ -29,8 +29,7 @@ test:
 check: test
 
 smoke-release:
-	$(PYTHON) -m build
-	$(PYTHON) scripts/smoke_release.py
+	$(PYTHON) scripts/smoke_release.py --build
 
 doctor:
 	$(PYTHON) -m mailatlas doctor
